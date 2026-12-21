@@ -769,6 +769,8 @@ pub struct StrokeRenderer {
     dual_area_left: u64,
     /// A dab was left out for want of budget.
     refused: bool,
+    /// Every dab rectangle so far, those [`with_clip`](Self::with_clip) left out included ([`Self::reach`]).
+    reach: Rect,
 }
 
 /// Most dab-rectangle pixels one stroke rasterizes: past it the stroke stops painting, so a very
@@ -902,10 +904,12 @@ impl StrokeRenderer {
                         area_left: p.area_left,
                         dual_area_left: p.dual_area_left,
                         refused: p.refused,
+                        reach: p.reach,
                     })
                 }
                 Some(m) => {
                     m.cov.union_max(&cov);
+                    m.reach = m.reach.union(&p.reach);
                     if let (Some(to), Some(from)) = (&mut m.dual, &dual) {
                         to.union_max(from);
                     }
@@ -958,6 +962,7 @@ impl StrokeRenderer {
             area_left: MAX_STROKE_DAB_AREA,
             dual_area_left: MAX_STROKE_DAB_AREA,
             refused: false,
+            reach: Rect::EMPTY,
         }
     }
 
@@ -998,6 +1003,13 @@ impl StrokeRenderer {
         self.cov.bounds
     }
 
+    /// Where the stroke's dabs reach so far, clipped or not: [`Self::bounds`] holds only the dabs
+    /// [`with_clip`](Self::with_clip) let through. Pattern Preview wraps a stroke painted wholly on
+    /// a copy of the canvas by it.
+    pub fn reach(&self) -> Rect {
+        self.reach
+    }
+
     fn raster_pending(&mut self) {
         let mut dabs = std::mem::take(&mut self.dab_buf);
         let mut duals = std::mem::take(&mut self.dual_buf);
@@ -1005,6 +1017,7 @@ impl StrokeRenderer {
         let mut native = [0.0f32; 8];
         for d in &dabs {
             let rect = self.ctx.dab_rect(d, false);
+            self.reach = self.reach.union(&rect);
             if !admit(self.clip, &mut self.area_left, &mut self.refused, rect) {
                 continue;
             }
@@ -1130,6 +1143,7 @@ impl StrokeRenderer {
             area_left: self.area_left,
             dual_area_left: self.dual_area_left,
             refused: self.refused,
+            reach: self.reach,
         };
         t.raster_pending();
         // Tiles whose coverage the tail doesn't change still composite the same: redraw them all.

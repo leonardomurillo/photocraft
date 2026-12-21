@@ -277,20 +277,35 @@ pub(crate) fn doc_cmyk_space(s: &Session) -> Option<std::sync::Arc<photocraft_co
 }
 
 /// View › Pattern Preview's painting (#8883): with `"wrap": true` a stroke that leaves one edge of
-/// the canvas comes back at the opposite one, as the repeated tiles show. The shifts a pass may
-/// also be painted at: a canvas width and/or height each way.
-fn wrap_shifts(p: &Value, canvas: Rect) -> Vec<(i32, i32)> {
-    if !flag(p, "wrap", false) || canvas.is_empty() {
-        return Vec::new();
-    }
-    let (w, h) = (canvas.x1 - canvas.x0, canvas.y1 - canvas.y0);
-    [-1, 0, 1].into_iter().flat_map(|i| [-1, 0, 1].map(move |j| (i * w, j * h))).filter(|d| *d != (0, 0)).collect()
+/// the canvas comes back at the opposite one, as the repeated tiles show.
+fn wraps(p: &Value, canvas: Rect) -> bool {
+    flag(p, "wrap", false) && !canvas.is_empty()
 }
 
-/// Whether a pass that painted `bounds`, moved by `d`, paints any of `canvas`: a copy that can't
-/// is never rendered, so a stroke away from the edges costs nothing extra.
-fn wrap_reaches(bounds: Rect, (dx, dy): (i32, i32), canvas: Rect) -> bool {
-    !bounds.translate(dx, dy).intersect(&canvas).is_empty()
+/// The most wrapped copies one pass renders. Each is a whole render of the pass, so a stroke
+/// across very many copies of a tiny canvas is bounded.
+// ponytail: copies past the cap are dropped; per-dab folding (as retouch's periodic.rs) if it matters.
+const MAX_WRAP_SHIFTS: usize = 256;
+
+/// The shifts, whole canvas widths and heights, at which a pass that painted `bounds` also paints
+/// `canvas`: the copies of the tile it crosses, however far from the canvas. None but (0, 0) for a
+/// stroke away from the edges, so it costs nothing extra.
+fn wrap_shifts(bounds: Rect, canvas: Rect) -> Vec<(i32, i32)> {
+    if bounds.is_empty() || canvas.is_empty() {
+        return Vec::new();
+    }
+    // The tile indices i with `lo + i·period < c1` and `hi + i·period > c0`.
+    let range = |lo: i32, hi: i32, c0: i32, c1: i32| {
+        let period = i64::from(c1) - i64::from(c0);
+        ((i64::from(c0) - i64::from(hi)).div_euclid(period) + 1)..=((i64::from(c1) - 1 - i64::from(lo)).div_euclid(period))
+    };
+    let (w, h) = (i64::from(canvas.x1) - i64::from(canvas.x0), i64::from(canvas.y1) - i64::from(canvas.y0));
+    let (xs, ys) = (range(bounds.x0, bounds.x1, canvas.x0, canvas.x1), range(bounds.y0, bounds.y1, canvas.y0, canvas.y1));
+    ys.flat_map(|j| xs.clone().map(move |i| (i, j)))
+        .filter(|&ij| ij != (0, 0))
+        .filter_map(|(i, j)| Some((i32::try_from(i.checked_mul(w)?).ok()?, i32::try_from(j.checked_mul(h)?).ok()?)))
+        .take(MAX_WRAP_SHIFTS)
+        .collect()
 }
 
 fn shifted(pts: &[StrokePoint], (dx, dy): (i32, i32)) -> Vec<StrokePoint> {
@@ -330,12 +345,12 @@ fn stroke_with(s: &mut Session, cmd: &str, p: &Value, label: &str, brush: BrushS
                 apply_auto_erase(&mut brush, surf, pts.first(), fg, raw_bg);
             }
             let unpainted = table.as_ref().map(|_| surf.clone());
-            let shifts = wrap_shifts(p, canvas);
+            let wrap = wraps(p, canvas);
             let reflected: Vec<Vec<StrokePoint>> = symmetry
                 .as_ref()
                 .map(|axis| axis.reflected_passes(&pts).into_iter().filter(|r| crate::symmetry_cmds::SymmetryAxis::has_distinct_mirror(&pts, r)).collect())
                 .unwrap_or_default();
-            let damage = if reflected.is_empty() && shifts.is_empty() {
+            let damage = if reflected.is_empty() && !wrap {
                 render_stroke_clipped(surf, &brush, &pts, sel.as_ref(), lock, zoom, Some(clip))
             } else {
                 let fmt = surf.format();
@@ -348,12 +363,13 @@ fn stroke_with(s: &mut Session, cmd: &str, p: &Value, label: &str, brush: BrushS
                 let original = render(&pts);
                 let mut copies: Vec<StrokeRenderer> = reflected.iter().map(|r| render(r)).collect();
                 // Each pass again at every shift its painted bounds reach the canvas from.
-                let passes: Vec<(&[StrokePoint], Rect)> = std::iter::once((pts.as_slice(), original.bounds()))
-                    .chain(reflected.iter().map(Vec::as_slice).zip(copies.iter().map(StrokeRenderer::bounds)))
+                let passes: Vec<(&[StrokePoint], Rect)> = std::iter::once((pts.as_slice(), original.reach()))
+                    .chain(reflected.iter().map(Vec::as_slice).zip(copies.iter().map(StrokeRenderer::reach)))
                     .collect();
                 let wrapped: Vec<StrokeRenderer> = passes
                     .iter()
-                    .flat_map(|(pass, bounds)| shifts.iter().filter(|d| wrap_reaches(*bounds, **d, canvas)).map(|d| render(&shifted(pass, *d))))
+                    .filter(|_| wrap)
+                    .flat_map(|(pass, bounds)| wrap_shifts(*bounds, canvas).into_iter().map(|d| render(&shifted(pass, d))))
                     .collect();
                 copies.extend(wrapped);
                 let pre = surf.clone();
@@ -587,10 +603,11 @@ pub struct LiveStroke {
     symmetry: Option<crate::symmetry_cmds::PaintingSymmetry>,
     mirrors: Vec<StrokeRenderer>,
     mirror_distinct: Vec<bool>,
-    /// Pattern Preview ([`wrap_shifts`]): the shifts a pass may also paint at, the canvas, and the
-    /// copies started so far: (pass, 0 the stroke and then its mirrors; shift; renderer). A copy
-    /// starts once its pass reaches the canvas from that shift, with the points so far.
-    shifts: Vec<(i32, i32)>,
+    /// Pattern Preview ([`wraps`]): whether passes also paint at the shifts that bring them onto
+    /// the canvas, the canvas, and the copies started so far: (pass, 0 the stroke and then its
+    /// mirrors; shift; renderer). A copy starts once its pass reaches the canvas from that shift
+    /// ([`wrap_shifts`]), with the points so far.
+    wrap: bool,
     canvas: Rect,
     /// The area a wrapped copy may paint, as the stroke's own renderer ([`paintable_area`]).
     clip: Rect,
@@ -705,7 +722,7 @@ impl LiveStroke {
             symmetry,
             mirrors,
             mirror_distinct,
-            shifts: wrap_shifts(p, canvas),
+            wrap: wraps(p, canvas),
             canvas,
             clip,
             wrapped: Vec::new(),
@@ -752,9 +769,9 @@ impl LiveStroke {
 
     /// Pattern Preview: `pts` (and their `reflected` passes) go to the wrapped copies already
     /// started, then a copy starts for each pass and shift that now reaches the canvas, as the
-    /// commit renders one ([`wrap_reaches`]), with that pass's points so far.
+    /// commit renders one ([`wrap_shifts`]), with that pass's points so far.
     fn push_wrapped(&mut self, pts: &[StrokePoint], reflected: &[Vec<StrokePoint>]) {
-        if self.shifts.is_empty() {
+        if !self.wrap {
             return;
         }
         let pass_of = |k: usize| if k == 0 { Some(pts) } else { reflected.get(k - 1).map(Vec::as_slice) };
@@ -767,14 +784,14 @@ impl LiveStroke {
         let mut history: Option<Vec<Vec<StrokePoint>>> = None;
         for k in 0..=self.mirrors.len() {
             // With the smoothing tail the commit paints at the end: a tail alone can reach an edge.
-            let reach = |r: &StrokeRenderer| r.bounds().union(&r.tail_bounds());
+            let reach = |r: &StrokeRenderer| r.reach().union(&r.tail_bounds());
             let bounds = match k.checked_sub(1) {
                 None => reach(&self.renderer),
                 Some(m) if self.mirror_distinct.get(m).copied().unwrap_or(false) => self.mirrors.get(m).map_or(Rect::EMPTY, reach),
                 Some(_) => continue,
             };
-            for d in self.shifts.clone() {
-                if !wrap_reaches(bounds, d, self.canvas) || self.wrapped.iter().any(|(j, e, _)| *j == k && *e == d) {
+            for d in wrap_shifts(bounds, self.canvas) {
+                if self.wrapped.iter().any(|(j, e, _)| *j == k && *e == d) {
                     continue;
                 }
                 let passes = history.get_or_insert_with(|| {

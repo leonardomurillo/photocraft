@@ -1549,6 +1549,36 @@ fn mixer_load_fills_the_reservoir_from_the_canvas_and_keeps_the_foreground() {
 /// #8883: with View › Pattern Preview (`"wrap": true`) a stroke that leaves one edge of the
 /// canvas comes back at the opposite one, as the repeated tiles show; one away from the edges
 /// paints once; the live preview shows what the commit paints.
+/// #9296 review (peeweek): a stroke painted on a copy more than one tile away from the canvas
+/// still comes back on it, as the repeated tiles show, for the commit and the live preview.
+#[test]
+fn pattern_preview_wraps_strokes_from_copies_beyond_the_next_tile() {
+    let new = || {
+        let mut s = Session::new();
+        s.execute("file.new", json!({"width": 60, "height": 40, "background": "transparent"})).unwrap();
+        s
+    };
+    let alpha = |s: &Session, x, y| surface(s).rgba(x, y)[3];
+    // Two tiles left (-100 + 120 = 20), two tiles up (-60 + 80 = 20), and three tiles diagonally.
+    for (from, at) in [([-100.0, 20.0], (20, 20)), ([30.0, -60.0], (30, 20)), ([-150.0, -100.0], (30, 20))] {
+        let mut s = new();
+        let points = json!([[from[0], from[1]], [from[0] + 1.0, from[1]]]);
+        s.execute("paint.stroke", json!({"points": points, "size": 10, "hardness": 1.0, "smoothing": 0.0, "wrap": true})).unwrap();
+        assert!(alpha(&s, at.0, at.1) > 0.99, "a dab at {from:?} lands on the canvas at {at:?}");
+    }
+    // A stroke dragged across several copies paints the whole row of the canvas it crosses.
+    let mut s = new();
+    s.execute("paint.stroke", json!({"points": [[30, 20], [-170, 20]], "size": 6, "hardness": 1.0, "smoothing": 0.0, "wrap": true})).unwrap();
+    for x in (0..60).step_by(5) {
+        assert!(alpha(&s, x, 20) > 0.99, "column {x}");
+    }
+    // The live stroke starts the copy two tiles over once the pointer gets there.
+    let p = json!({"points": [[30, 20]], "size": 6, "hardness": 1.0, "smoothing": 0.0, "wrap": true, "target": "pixels"});
+    let mut live = LiveStroke::begin(&new(), &p).unwrap();
+    live.push(&[StrokePoint::new(-100.0, 20.0, 1.0)]).unwrap();
+    assert!(live.wrapped.iter().any(|(k, d, _)| *k == 0 && *d == (120, 0)), "{:?}", live.wrapped.iter().map(|(k, d, _)| (*k, *d)).collect::<Vec<_>>());
+}
+
 #[test]
 fn pattern_preview_strokes_wrap_round_the_canvas() {
     let new = || {
